@@ -26,6 +26,8 @@ BODIES = {
  'Плутон':(.62,'Карликовая планета','Ледяная поверхность; слабая гравитация.')}
 TERRAINS=['Пологий','Волнистый','Холмистый','Гористый','Кратерный']
 G0=9.80665; VE=2200.; DT=.12
+# Дискретное множество посадочных устройств: 0 — подушка, 3–10 — опоры.
+SUPPORT_OPTIONS = (0, 3, 4, 5, 6, 7, 8, 9, 10)
 
 @dataclass(frozen=True)
 class Design:
@@ -44,7 +46,8 @@ class Settings:
     no_show:bool=False
     fps:int=12
     max_time:float=90.
-    episodes_per_design:int=3
+    episodes_per_design:int=5
+    validation_repeats:int=10
 
 
 def terrain(x,kind):
@@ -133,13 +136,15 @@ def sample_design(rng,g):
     # Размер тяги обучается в зависимости от веса, но не фиксируется заранее.
     ratio=float(rng.uniform(.8,3.4))
     thrust=float(np.clip((dry+fuel)*g*ratio,1200,18000))
-    return Design(dry,fuel,thrust,int(rng.choice([0,3,4,5,6,7,8,9,10])))
+    return Design(dry,fuel,thrust,int(rng.choice(SUPPORT_OPTIONS)))
 
 def mutate(d,rng):
     return design_from_vector([d.dry_mass*rng.uniform(.80,1.20),d.fuel_mass*rng.uniform(.76,1.25),
-         d.thrust*rng.uniform(.72,1.30),int(rng.choice([d.support,0,3,4,5,6,7,8,9,10]))])
+         d.thrust*rng.uniform(.72,1.30),int(rng.choice((d.support, *SUPPORT_OPTIONS)))])
 
 def score_design(d,g,seeds,max_time):
+    # Целевая функция смешанной дискретно-непрерывной оптимизации.
+    # Максимизируется доля успехов со штрафами за массу, тягу и ошибки касания.
     trials=[run_landing(d,g,i%5,int(s),max_time) for i,s in enumerate(seeds)]
     n=sum(r['success'] for r in trials)
     # Надёжность приоритетнее минимизации массы; стоимость конструкции вторична.
@@ -154,6 +159,9 @@ def optimize(cfg:Settings):
     best=None;bestscore=-1e20;rows=[];attempts=[];first_success=None
     for i in range(cfg.iterations):
         d=sample_design(rng,g) if best is None or rng.random()<.30 else mutate(best,rng)
+        # Лекция 10: систематический обход дискретных вариантов.
+        if i < len(SUPPORT_OPTIONS):
+            d=Design(d.dry_mass,d.fuel_mass,d.thrust,SUPPORT_OPTIONS[i])
         score,trials=score_design(d,g,seeds,cfg.max_time)
         # Финальная проверка
         if score>bestscore:bestscore=score;best=d
@@ -171,7 +179,20 @@ def optimize(cfg:Settings):
         tests=[run_landing(d,g,k,check_seeds[k],cfg.max_time) for k in range(5)]
         finalists.append((sum(t['success'] for t in tests),sum(abs(t['vy'])+abs(t['x']) for t in tests),d,tests))
     finalists.sort(key=lambda v:(-v[0],v[1]))
-    nbest,_,best,checks=finalists[0]
+    _,_,best,_=finalists[0]
+    # Независимый контроль после завершения выбора; не участвует в оптимизации.
+    check_seeds=[cfg.seed+1000000+k*71 for k in range(5)]
+    checks=[run_landing(best,g,k,check_seeds[k],cfg.max_time) for k in range(5)]
+    nbest=sum(t['success'] for t in checks)
+    validation=[]
+    for k in range(5):
+        tests=[run_landing(best,g,k,cfg.seed+2000000+k*100000+j,cfg.max_time) for j in range(cfg.validation_repeats)]
+        n=len(tests); successes=sum(t['success'] for t in tests); phat=successes/n
+        z=1.96; den=1+z*z/n; center=(phat+z*z/(2*n))/den
+        half=z*math.sqrt(phat*(1-phat)/n+z*z/(4*n*n))/den
+        validation.append([TERRAINS[k],n,successes,phat,max(0,center-half),min(1,center+half)])
+    save_csv(out/'validation.csv',['рельеф','испытаний','успехов','доля','нижняя_95','верхняя_95'],validation)
+    print('Независимая серия:',sum(r[2] for r in validation),'/',sum(r[1] for r in validation))
 
     anim=[]
     for k in range(2):
@@ -432,11 +453,12 @@ def main():
     p.add_argument('--body',choices=list(BODIES),default=None);p.add_argument('--iterations',type=int,default=90)
     p.add_argument('--seed',type=int,default=42);p.add_argument('--output',default='results');p.add_argument('--no-gui',action='store_true')
     p.add_argument('--no-animation',action='store_true');p.add_argument('--no-show',action='store_true');p.add_argument('--fps',type=int,default=12)
-    p.add_argument('--max-time',type=float,default=90);p.add_argument('--trials',type=int,default=3)
+    p.add_argument('--max-time',type=float,default=90);p.add_argument('--trials',type=int,default=5)
+    p.add_argument("--validation-repeats",type=int,default=10)
     a=p.parse_args()
     body=a.body if a.body else ('Луна' if a.no_gui else choose_body_gui())
     if body is None:return
-    if a.iterations<1 or a.trials<1 or a.fps<1 or a.max_time<5:p.error('Неверные параметры расчёта')
-    cfg=Settings(body=body,iterations=a.iterations,seed=a.seed,output=a.output,no_animation=a.no_animation,no_show=a.no_show,fps=a.fps,max_time=a.max_time,episodes_per_design=a.trials)
+    if a.iterations<1 or a.trials<5 or a.validation_repeats<1 or a.iterations<8 or a.fps<1 or a.max_time<5:p.error('Неверные параметры расчёта')
+    cfg=Settings(body=body,iterations=a.iterations,seed=a.seed,output=a.output,no_animation=a.no_animation,no_show=a.no_show,fps=a.fps,max_time=a.max_time,episodes_per_design=a.trials,validation_repeats=a.validation_repeats)
     optimize(cfg)
 if __name__=='__main__':main()
